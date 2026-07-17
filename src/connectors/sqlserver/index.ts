@@ -6,6 +6,7 @@ import {
   DSNParser,
   SQLResult,
   SQLResultSet,
+  DatabaseMessage,
   TableColumn,
   TableIndex,
   StoredProcedure,
@@ -20,7 +21,13 @@ import { SafeURL } from "../../utils/safe-url.js";
 import { obfuscateDSNPassword } from "../../utils/dsn-obfuscate.js";
 import { SQLRowLimiter } from "../../utils/sql-row-limiter.js";
 import { objectRows } from "../../utils/result-columns.js";
-import { LEADING_SQL_NOISE, splitSQLStatements, stripCommentsAndStrings } from "../../utils/sql-parser.js";
+import {
+  LEADING_SQL_NOISE,
+  splitSQLStatements,
+  stripCommentsAndStrings,
+  splitSQLServerBatches,
+  type SQLServerBatch,
+} from "../../utils/sql-parser.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import {
   assertNoReadOnlyEscapes,
@@ -696,48 +703,39 @@ export class SQLServerConnector implements Connector {
         : explainQuery(this.config, query, options.readonly, parameters);
     }
 
+    // `GO` is a client directive the server never sees, so a script carrying one
+    // has to be cut up and sent batch by batch. Scripts without a separator —
+    // the overwhelming majority — stay on the single round trip below.
+    const batches = splitSQLServerBatches(sqlQuery);
+    if (batches.length === 0) {
+      // Nothing but separators (or nothing at all): no statement to run. SSMS
+      // treats that as a no-op, and falling through would hand the raw `GO`
+      // to the server, which has no idea what it is. `resultSets` is one entry
+      // per statement, so no statements means no entries — an empty array, not
+      // a synthetic zero-row set that would claim something had run.
+      return { resultSets: [] };
+    }
+    if (batches.length > 1 || batches.some((batch) => batch.count > 1)) {
+      return this.executeBatches(batches, options, parameters);
+    }
+
     try {
+      // Exactly one batch here, so at most a trailing `GO`, which the splitter
+      // has already removed; work from its text rather than the original, or
+      // the server would reject the separator — and the source SQL reported
+      // back would carry a `GO` the server never saw.
+      const batchSQL = batches[0].sql;
+
       // Computed once and threaded into buildResultSets below (directly, or via
       // executeReadOnly) rather than re-derived from SQL text on every call.
-      const statements = splitSQLStatements(sqlQuery, "sqlserver");
+      const statements = splitSQLStatements(batchSQL, "sqlserver");
       const isSingleStatement = statements.length === 1;
 
-      // Apply maxRows limit (with a truncation probe row) to every row-returning
-      // statement of the batch, so a SELECT after the leading statement is capped
-      // too. A single statement is rewritten in place so its text (trailing
-      // semicolon, surrounding whitespace) reaches the server as written.
-      // The splitter drops the batch's final semicolon, which a trailing MERGE
-      // requires, so it is put back when the source had one.
-      let processedSQL = sqlQuery;
-      if (options.maxRows) {
-        const maxRows = options.maxRows;
-        if (isSingleStatement) {
-          processedSQL = SQLRowLimiter.applyMaxRowsForSQLServerWithTruncationProbe(sqlQuery, maxRows).sql;
-        } else {
-          // Reconstructed semicolons go on their own line: the splitter trims
-          // each segment, so one that ends in a `--` line comment would
-          // otherwise swallow a semicolon placed on the same line.
-          const terminator = sqlQuery.trimEnd().endsWith(";") ? "\n;" : "";
-          // The splitter cannot tell a batch statement from a semicolon-
-          // terminated statement inside a module body (T-SQL has no body
-          // quoting), and a CREATE/ALTER PROCEDURE/FUNCTION/TRIGGER body runs
-          // to the end of the batch. Rewriting from there on would bake TOP
-          // into the stored definition, so segments from the first module
-          // definition onward are sent as written.
-          const moduleStart = statements.findIndex((statement) =>
-            SQLServerConnector.MODULE_DEFINITION.test(stripCommentsAndStrings(statement, "sqlserver"))
-          );
-          const rewritable = moduleStart === -1 ? statements.length : moduleStart;
-          processedSQL =
-            statements
-              .map((statement, i) =>
-                i < rewritable
-                  ? SQLRowLimiter.applyMaxRowsForSQLServerWithTruncationProbe(statement, maxRows).sql
-                  : statement
-              )
-              .join("\n;\n") + terminator;
-        }
-      }
+      const processedSQL = SQLServerConnector.applyMaxRowsToBatch(
+        batchSQL,
+        statements,
+        options.maxRows
+      );
 
       // Engine-level read-only enforcement: SQL Server has no
       // BEGIN TRANSACTION READ ONLY, so we wrap in a transaction and
@@ -762,7 +760,7 @@ export class SQLServerConnector implements Connector {
         result.rowsAffected,
         // Original (pre-rewrite) statement text for attribution; undefined for
         // multi-statement batches, where attribution would be a guess.
-        isSingleStatement ? sqlQuery : undefined,
+        isSingleStatement ? batchSQL : undefined,
         options.maxRows,
       );
       return {
@@ -874,6 +872,172 @@ export class SQLServerConnector implements Connector {
       sets[0].sql = sourceSql;
     }
     return sets;
+  }
+
+  /**
+   * Apply maxRows (with a truncation probe row) to every row-returning
+   * statement of one batch, so a SELECT after the leading statement is capped
+   * too. Shared by the single-batch path and executeBatches: a `GO` script
+   * must be capped exactly the way a plain batch is.
+   *
+   * A single statement is rewritten in place so its text (trailing semicolon,
+   * surrounding whitespace) reaches the server as written. The splitter drops
+   * the batch's final semicolon, which a trailing MERGE requires, so it is put
+   * back when the source had one.
+   */
+  private static applyMaxRowsToBatch(
+    batchSQL: string,
+    statements: string[],
+    maxRows: number | undefined
+  ): string {
+    if (!maxRows) {
+      return batchSQL;
+    }
+    if (statements.length === 1) {
+      return SQLRowLimiter.applyMaxRowsForSQLServerWithTruncationProbe(batchSQL, maxRows).sql;
+    }
+    // Reconstructed semicolons go on their own line: the splitter trims
+    // each segment, so one that ends in a `--` line comment would
+    // otherwise swallow a semicolon placed on the same line.
+    const terminator = batchSQL.trimEnd().endsWith(";") ? "\n;" : "";
+    // The splitter cannot tell a batch statement from a semicolon-
+    // terminated statement inside a module body (T-SQL has no body
+    // quoting), and a CREATE/ALTER PROCEDURE/FUNCTION/TRIGGER body runs
+    // to the end of the batch. Rewriting from there on would bake TOP
+    // into the stored definition, so segments from the first module
+    // definition onward are sent as written.
+    const moduleStart = statements.findIndex((statement) =>
+      SQLServerConnector.MODULE_DEFINITION.test(stripCommentsAndStrings(statement, "sqlserver"))
+    );
+    const rewritable = moduleStart === -1 ? statements.length : moduleStart;
+    return (
+      statements
+        .map((statement, i) =>
+          i < rewritable
+            ? SQLRowLimiter.applyMaxRowsForSQLServerWithTruncationProbe(statement, maxRows).sql
+            : statement
+        )
+        .join("\n;\n") + terminator
+    );
+  }
+
+  /**
+   * Run a `GO`-separated script one batch per round trip.
+   *
+   * The single-batch path sends SQL through node-mssql's `request.query`, which
+   * is an sp_executesql RPC: one batch, inside a nested scope. Neither suits a
+   * script. CREATE PROCEDURE must be alone in its batch, and a session-scoped
+   * SET has to outlive the statement that set it — sp_executesql reverts it on
+   * scope exit. So batches go through `request.batch` instead.
+   *
+   * That costs the isolation sp_executesql was providing: `request.batch` runs
+   * at nest level 0 and leaves SET options on the session, and the shared pool
+   * hands that same session to the next caller — one stray `SET NOEXEC ON`
+   * would silently swallow every later query. Hence a private pool per call,
+   * pinned to one connection and closed at the end: the session dies with it and
+   * takes any leaked state along. The price is a connect per call, paid only by
+   * scripts that actually carry a separator.
+   */
+  private async executeBatches(
+    batches: SQLServerBatch[],
+    options: ExecuteOptions,
+    parameters?: any[]
+  ): Promise<SQLResult> {
+    if (!this.config) {
+      throw new Error("Not connected to SQL Server database");
+    }
+
+    // A rollback guard cannot span batches: each `GO` ends the batch a
+    // transaction would have to live in, and DDL like CREATE PROCEDURE is
+    // exactly what such scripts carry. Refuse rather than half-enforce.
+    if (options.readonly) {
+      throw new Error(
+        "Read-only mode does not support the GO batch separator: a rollback guard cannot span batches"
+      );
+    }
+
+    // A batch can carry parameters — node-mssql prepends the DECLARE/SET, which
+    // is how the EXPLAIN paths bind them. What has no obvious answer is which
+    // batch of a multi-batch script they belong to: binding them to every batch
+    // would redeclare them per batch, binding them to one would need the caller
+    // to say which. Refuse until there is a use case that settles it.
+    if (parameters && parameters.length > 0) {
+      throw new Error("Parameters are not supported alongside the GO batch separator");
+    }
+
+    const batchPool = new sql.ConnectionPool({
+      ...this.config,
+      pool: { ...this.config.pool, max: 1, min: 1 },
+    });
+
+    const messages: DatabaseMessage[] = [];
+    const resultSets: SQLResultSet[] = [];
+
+    try {
+      await batchPool.connect();
+
+      for (const [index, batch] of batches.entries()) {
+        // Attribution is decided per batch, on the same rule the single-batch
+        // path uses: name the source SQL only where the batch cannot be
+        // anything but one statement. A `GO` bounds a batch but says nothing
+        // about how many statements are inside it.
+        //
+        // Both this test and the attribution below read `batch.sql`, the text
+        // as written, never the rewrite: a TOP the caller never typed must not
+        // come back as the SQL they ran.
+        const statements = splitSQLStatements(batch.sql, "sqlserver");
+        const isSingleStatement = statements.length === 1;
+
+        // maxRows is applied per batch, by the same rewrite the single-batch
+        // path uses. Per batch is the only thing that means anything here:
+        // each `GO` batch is capped on its own, so each can be cut off on its
+        // own, and one script can carry both a truncated read and a complete one.
+        const batchSQL = SQLServerConnector.applyMaxRowsToBatch(
+          batch.sql,
+          statements,
+          options.maxRows
+        );
+
+        // max:1 + sequential awaits guarantee every batch hits the same session,
+        // which is the whole point: state has to carry from one to the next.
+        for (let run = 0; run < batch.count; run++) {
+          const request = batchPool.request();
+          const batchMessages = collectInfoMessages(request);
+          // Positional rows; buildResultSets rebuilds the objects (see objectRows).
+          request.arrayRowMode = true;
+
+          let result: sql.IResult<any>;
+          try {
+            result = await request.batch(batchSQL);
+          } catch (error) {
+            // Name the batch: in a long script the server's line numbers are
+            // relative to the batch, which is useless without knowing which.
+            throw new Error(`batch ${index + 1} of ${batches.length}: ${(error as Error).message}`);
+          } finally {
+            messages.push(...batchMessages);
+          }
+
+          // Each batch contributes its own sets, in execution order, so a
+          // script's reads stay separated the same way a single batch's do.
+          const batchSets = SQLServerConnector.buildResultSets(
+            result.recordsets,
+            result.rowsAffected,
+            isSingleStatement ? batch.sql : undefined,
+            options.maxRows
+          );
+          resultSets.push(...batchSets);
+        }
+      }
+    } catch (error) {
+      throw new Error(`Failed to execute query: ${(error as Error).message}`);
+    } finally {
+      await batchPool.close();
+    }
+
+    return {
+      resultSets,
+      ...(messages.length > 0 ? { messages } : {}),
+    };
   }
 
   /**
