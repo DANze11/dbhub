@@ -3,6 +3,7 @@ import { MSSQLServerContainer, type StartedMSSQLServerContainer } from '@testcon
 import { SQLServerConnector } from '../sqlserver/index.js';
 import { IntegrationTestBase, type TestContainer, type DatabaseTestConfig } from './shared/integration-test-base.js';
 import type { Connector } from '../interface.js';
+import { isBatchFailure } from '../batch-failure.js';
 
 class SQLServerTestContainer implements TestContainer {
   constructor(private container: StartedMSSQLServerContainer) {}
@@ -716,6 +717,116 @@ describe('SQL Server Connector Integration Tests', () => {
           {}
         )
       ).rejects.toThrow(/batch 2 of 2/);
+    });
+
+    it('keeps the output of batches that ran before a failure', async () => {
+      // Batch 1 has already run by the time batch 2 fails, so its output is the
+      // only record of what the script did. Dropping it with the error would
+      // leave the caller unable to tell what was applied.
+      const error = await sqlServerTest.connector
+        .executeSQL(
+          ['SELECT 1 AS a', 'GO', 'SELECT * FROM no_such_table_xyz', 'GO', 'SELECT 3 AS c', 'GO'].join('\n'),
+          {}
+        )
+        .then(
+          () => { throw new Error('expected the script to fail'); },
+          (e: unknown) => e
+        );
+
+      expect(isBatchFailure(error)).toBe(true);
+      if (!isBatchFailure(error)) return;
+      expect(error.failedBatch).toBe(2);
+      expect(error.totalBatches).toBe(3);
+      expect(error.message).toMatch(/batch 2 of 3/);
+      expect(error.partialResult.resultSets.map((set) => set.rows)).toEqual([[{ a: 1 }]]);
+    });
+
+    it('stops at the failing batch, while what ran before it stays applied', async () => {
+      // The reason partial output matters, shown on real side effects: batch 1
+      // creates a table and that survives the failure, batch 3 never runs. A
+      // caller told only "batch 2 failed" would not know the table now exists.
+      try {
+        const error = await sqlServerTest.connector
+          .executeSQL(
+            [
+              'CREATE TABLE go_fail_probe (id INT)',
+              'GO',
+              'SELECT * FROM no_such_table_xyz',
+              'GO',
+              'INSERT INTO go_fail_probe VALUES (1)',
+              'GO',
+            ].join('\n'),
+            {}
+          )
+          .then(
+            () => { throw new Error('expected the script to fail'); },
+            (e: unknown) => e
+          );
+
+        expect(isBatchFailure(error)).toBe(true);
+        if (!isBatchFailure(error)) return;
+        expect(error.failedBatch).toBe(2);
+        expect(error.partialResult.resultSets).toHaveLength(1);
+        // No explicit transaction was opened, so the session's @@TRANCOUNT is 0
+        // regardless of the failure — unlike the BEGIN TRAN scenario below.
+        expect(error.openTransactionRolledBack).toBe(false);
+
+        const count = await sqlServerTest.connector.executeSQL(
+          'SELECT COUNT(*) AS n FROM go_fail_probe',
+          {}
+        );
+        // The table exists — batch 1 ran — and is empty — batch 3 did not.
+        expect(count.resultSets[0].rows[0].n).toBe(0);
+      } finally {
+        await sqlServerTest.connector.executeSQL(
+          "IF OBJECT_ID('go_fail_probe') IS NOT NULL DROP TABLE go_fail_probe",
+          {}
+        );
+      }
+    });
+
+    it('rolls back an explicit transaction left open when a later batch fails', async () => {
+      // Output is not the same as what was kept: this script's partial result
+      // shows the CREATE TABLE/INSERT having run, but the table never persists,
+      // because the transaction wrapping them was still open — @@TRANCOUNT > 0
+      // — when the failure tore down the session, and the server rolls back
+      // whatever transaction is still open on a session it closes.
+      try {
+        const error = await sqlServerTest.connector
+          .executeSQL(
+            [
+              'BEGIN TRAN',
+              'GO',
+              'CREATE TABLE go_tx_probe (id INT); INSERT INTO go_tx_probe VALUES (1)',
+              'GO',
+              'SELECT * FROM no_such_table_xyz',
+              'GO',
+              'COMMIT',
+              'GO',
+            ].join('\n'),
+            {}
+          )
+          .then(
+            () => { throw new Error('expected the script to fail'); },
+            (e: unknown) => e
+          );
+
+        expect(isBatchFailure(error)).toBe(true);
+        if (!isBatchFailure(error)) return;
+        expect(error.failedBatch).toBe(3);
+        expect(error.openTransactionRolledBack).toBe(true);
+
+        const after = await sqlServerTest.connector.executeSQL(
+          "SELECT OBJECT_ID('go_tx_probe') AS id",
+          {}
+        );
+        expect(after.resultSets[0].rows[0].id).toBeNull();
+      } finally {
+        await sqlServerTest.connector.executeSQL(
+          "IF OBJECT_ID('go_tx_probe') IS NOT NULL DROP TABLE go_tx_probe",
+          {}
+        );
+      }
     });
 
     it('refuses GO in read-only mode', async () => {

@@ -29,6 +29,7 @@ import {
   type SQLServerBatch,
 } from "../../utils/sql-parser.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
+import { batchFailure, isBatchFailure } from "../batch-failure.js";
 import {
   assertNoReadOnlyEscapes,
   bindParameters,
@@ -922,6 +923,20 @@ export class SQLServerConnector implements Connector {
   }
 
   /**
+   * Whether a transaction is still open on the pool's single session. `undefined`
+   * when the question itself fails — that says nothing about the transaction,
+   * so it must not be reported as "no".
+   */
+  private static async hasOpenTransaction(pool: sql.ConnectionPool): Promise<boolean | undefined> {
+    try {
+      const result = await pool.request().batch("SELECT @@TRANCOUNT AS tc");
+      return Number(result.recordset?.[0]?.tc ?? 0) > 0;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Run a `GO`-separated script one batch per round trip.
    *
    * The single-batch path sends SQL through node-mssql's `request.query`, which
@@ -1009,12 +1024,53 @@ export class SQLServerConnector implements Connector {
           let result: sql.IResult<any>;
           try {
             result = await request.batch(batchSQL);
+            messages.push(...batchMessages);
           } catch (error) {
+            // Include any info messages the failing batch emitted before its error.
+            messages.push(...batchMessages);
+
             // Name the batch: in a long script the server's line numbers are
             // relative to the batch, which is useless without knowing which.
-            throw new Error(`batch ${index + 1} of ${batches.length}: ${(error as Error).message}`);
-          } finally {
-            messages.push(...batchMessages);
+            // With `GO <n>` name the run too — "failed on run 57 of 100" is the
+            // difference between a data problem and a first-run problem.
+            const where = batch.count > 1
+              ? `batch ${index + 1} of ${batches.length} (run ${run + 1} of ${batch.count})`
+              : `batch ${index + 1} of ${batches.length}`;
+
+            // Everything before this point has run, so its output travels with the
+            // error rather than being dropped. Execution stops here: later batches
+            // do not run. Snapshot first — the transaction check below is another
+            // request, and nothing it does may reach what gets reported.
+            const partialResult: SQLResult = {
+              resultSets: [...resultSets],
+              ...(messages.length > 0 ? { messages: [...messages] } : {}),
+            };
+
+            // Output is not the same as what was kept. The session is closed right
+            // after this, and the server rolls back any transaction still open on
+            // it — so a script that said BEGIN TRAN and failed before COMMIT
+            // reports inserts that are no longer there. Ask only while the session
+            // is still answering: an error the server reported itself carries a
+            // number, while a timeout or a dropped socket does not, and probing
+            // one of those could hang for the whole request timeout.
+            const serverReported = typeof (error as { number?: unknown }).number === "number";
+            const openTransactionRolledBack = serverReported
+              ? await SQLServerConnector.hasOpenTransaction(batchPool)
+              : undefined;
+
+            throw batchFailure(
+              `Failed to execute query: ${where}: ${(error as Error).message}`,
+              partialResult,
+              index + 1,
+              batches.length,
+              {
+                ...(batch.count > 1 ? { failedRun: run + 1, totalRuns: batch.count } : {}),
+                ...(openTransactionRolledBack !== undefined ? { openTransactionRolledBack } : {}),
+                // Keeps the driver's error number, line and preceding errors for
+                // whoever debugs this; the message alone carries only the last one.
+                cause: error,
+              }
+            );
           }
 
           // Each batch contributes its own sets, in execution order, so a
@@ -1029,9 +1085,16 @@ export class SQLServerConnector implements Connector {
         }
       }
     } catch (error) {
+      // A batch failure already carries its final message and the output of the
+      // batches that ran; re-wrapping it here would strip both.
+      if (isBatchFailure(error)) {
+        throw error;
+      }
       throw new Error(`Failed to execute query: ${(error as Error).message}`);
     } finally {
-      await batchPool.close();
+      // Quietly: a close that throws would replace the error in flight — and with
+      // it the output of the batches that ran.
+      await closeQuietly(() => batchPool.close());
     }
 
     return {

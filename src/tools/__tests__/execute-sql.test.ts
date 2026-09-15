@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createExecuteSqlToolHandler } from '../execute-sql.js';
 import { ConnectorManager } from '../../connectors/manager.js';
 import { getToolRegistry } from '../registry.js';
+import { batchFailure } from '../../connectors/batch-failure.js';
 import type { Connector, SQLResult } from '../../connectors/interface.js';
 import { createMockConnector, describeRequestTracking, parseToolResponse } from './helpers.js';
 
@@ -111,6 +112,169 @@ describe('execute-sql tool', () => {
 
       expect(result.isError).toBe(true);
       expect(parsed.code).toBe('EXECUTION_ERROR');
+    });
+  });
+
+  describe('batch failure partial results', () => {
+    it('surfaces partial statements and messages from a failed GO batch', async () => {
+      const partialResult: SQLResult = {
+        resultSets: [
+          { sql: 'SELECT 1', rows: [{ id: 1 }], rowCount: 1 },
+          { sql: 'SELECT 2', rows: [{ id: 2 }], rowCount: 1 },
+        ],
+        messages: [{ text: 'batch 1 notice' }],
+      };
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(
+        batchFailure('Failed to execute query: batch 2 of 3: server error', partialResult, 2, 3)
+      );
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'SELECT 1\nGO\nBAD\nGO\nSELECT 3' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect(result.isError).toBe(true);
+      expect(parsedResult.code).toBe('EXECUTION_ERROR');
+      expect(parsedResult.error).toBe('Failed to execute query: batch 2 of 3: server error');
+      expect(parsedResult.details.statements).toEqual([
+        { sql: 'SELECT 1', rows: [{ id: 1 }], count: 1 },
+        { sql: 'SELECT 2', rows: [{ id: 2 }], count: 1 },
+      ]);
+      expect(parsedResult.details.messages).toEqual([{ text: 'batch 1 notice' }]);
+      expect(parsedResult.details.failed_batch).toBe(2);
+      expect(parsedResult.details.total_batches).toBe(3);
+      expect(parsedResult.details.source_id).toBe('test_source');
+    });
+
+    it('handles a batch failure with no completed batches', async () => {
+      const partialResult: SQLResult = { resultSets: [] };
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(
+        batchFailure('Failed to execute query: batch 1 of 2: server error', partialResult, 1, 2)
+      );
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'BAD\nGO\nSELECT 1' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect(result.isError).toBe(true);
+      expect(parsedResult.details.statements).toEqual([]);
+      expect(parsedResult.details.failed_batch).toBe(1);
+      expect('messages' in parsedResult.details).toBe(false);
+    });
+
+    it('does not attach batch-failure details for a plain execution error', async () => {
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(new Error('Database error'));
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'SELECT * FROM invalid_table' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect(result.isError).toBe(true);
+      expect(parsedResult.code).toBe('EXECUTION_ERROR');
+      expect(parsedResult.error).toBe('Database error');
+      expect(parsedResult.details).toBeUndefined();
+    });
+
+    it('includes failed_run/total_runs when the failing batch is a GO <n> run', async () => {
+      const partialResult: SQLResult = { resultSets: [] };
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(
+        batchFailure('Failed to execute query: batch 1 of 1, run 2 of 5: server error', partialResult, 1, 1, {
+          failedRun: 2,
+          totalRuns: 5,
+        })
+      );
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'BAD\nGO 5' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect(parsedResult.details.failed_run).toBe(2);
+      expect(parsedResult.details.total_runs).toBe(5);
+    });
+
+    it('omits failed_run/total_runs when the failing batch is not a GO <n> run', async () => {
+      const partialResult: SQLResult = { resultSets: [] };
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(
+        batchFailure('Failed to execute query: batch 1 of 1: server error', partialResult, 1, 1)
+      );
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'BAD' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect('failed_run' in parsedResult.details).toBe(false);
+      expect('total_runs' in parsedResult.details).toBe(false);
+    });
+
+    it('surfaces open_transaction_rolled_back: true', async () => {
+      const partialResult: SQLResult = { resultSets: [] };
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(
+        batchFailure('Failed to execute query: batch 1 of 1: server error', partialResult, 1, 1, {
+          openTransactionRolledBack: true,
+        })
+      );
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'BEGIN TRAN\nBAD' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect(parsedResult.details.open_transaction_rolled_back).toBe(true);
+    });
+
+    it('surfaces open_transaction_rolled_back: false', async () => {
+      const partialResult: SQLResult = { resultSets: [] };
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(
+        batchFailure('Failed to execute query: batch 1 of 1: server error', partialResult, 1, 1, {
+          openTransactionRolledBack: false,
+        })
+      );
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'BAD' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect(parsedResult.details.open_transaction_rolled_back).toBe(false);
+    });
+
+    it('omits open_transaction_rolled_back when it could not be checked', async () => {
+      const partialResult: SQLResult = { resultSets: [] };
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(
+        batchFailure('Failed to execute query: batch 1 of 1: server error', partialResult, 1, 1)
+      );
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'BAD' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect('open_transaction_rolled_back' in parsedResult.details).toBe(false);
+    });
+
+    it('classifies a batch failure as EXECUTION_ERROR with partial output even when it also carries a network error code', async () => {
+      // Pins the ordering in runToolRequest (tool-handler-helpers.ts): isBatchFailure is checked before
+      // tryClassifyConnectionError, so a batch failure's partial output is
+      // never discarded in favor of a generic connection-error message - even
+      // if the underlying error happens to carry a network `code`.
+      const partialResult: SQLResult = {
+        resultSets: [{ sql: 'SELECT 1', rows: [{ id: 1 }], rowCount: 1 }],
+      };
+      const failure = Object.assign(
+        batchFailure('Failed to execute query: batch 2 of 3: server error', partialResult, 2, 3),
+        { code: 'ECONNRESET' }
+      );
+      vi.mocked(mockConnector.executeSQL).mockRejectedValue(failure);
+      // Explicit for this test: a neighboring describe block's mockReturnValue
+      // is not reset by clearAllMocks, so pin the source type here rather than
+      // relying on whatever the last describe block left behind.
+      vi.mocked(ConnectorManager.getSourceConfig).mockReturnValue({ type: 'sqlserver' } as any);
+
+      const handler = createExecuteSqlToolHandler('test_source');
+      const result: any = await handler({ sql: 'SELECT 1\nGO\nBAD\nGO\nSELECT 3' }, null);
+      const parsedResult = parseToolResponse(result);
+
+      expect(result.isError).toBe(true);
+      expect(parsedResult.code).toBe('EXECUTION_ERROR');
+      expect(parsedResult.details.statements).toEqual([
+        { sql: 'SELECT 1', rows: [{ id: 1 }], count: 1 },
+      ]);
     });
   });
 

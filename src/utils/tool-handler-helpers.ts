@@ -5,6 +5,7 @@
 
 import type { Connector, ConnectorType, SQLResultSet } from "../connectors/interface.js";
 import { ConnectorManager } from "../connectors/manager.js";
+import { isBatchFailure, type BatchFailure } from "../connectors/batch-failure.js";
 import { allowedKeywords } from "./allowed-keywords.js";
 import { requestStore } from "../requests/index.js";
 import { getClientIdentifier } from "./client-identifier.js";
@@ -48,6 +49,29 @@ export function toStatementsPayload(
     // (and complete results don't pay the extra tokens).
     ...(set.truncated ? { truncated: true } : {}),
   }));
+}
+
+/**
+ * Shapes a `BatchFailure`'s partial output into the `details` object for a
+ * tool's error response. Shared by execute_sql and custom tools so a batch
+ * failure surfaces the same fields (partial statements/messages, which batch
+ * failed, `GO <n>` run info when present, and whether an open transaction was
+ * rolled back) regardless of entry point.
+ */
+function batchFailureDetails(failure: BatchFailure, sourceId: string): Record<string, any> {
+  return {
+    statements: toStatementsPayload(failure.partialResult.resultSets),
+    ...(failure.partialResult.messages?.length ? { messages: failure.partialResult.messages } : {}),
+    failed_batch: failure.failedBatch,
+    total_batches: failure.totalBatches,
+    ...(failure.failedRun !== undefined
+      ? { failed_run: failure.failedRun, total_runs: failure.totalRuns }
+      : {}),
+    ...(failure.openTransactionRolledBack !== undefined
+      ? { open_transaction_rolled_back: failure.openTransactionRolledBack }
+      : {}),
+    source_id: sourceId,
+  };
 }
 
 /**
@@ -232,6 +256,25 @@ export async function runToolRequest<T>(
 
     if (error instanceof ToolError) {
       return createToolErrorResponse(error.message, error.code);
+    }
+
+    // Checked before connection-error classification. classifyConnectionError
+    // only matches on err.code/err.errno/the tunnel marker, and batchFailure()
+    // sets none of those, so this ordering doesn't shadow anything today - it's
+    // a preventive guard in case a batch failure ever does pick up a network
+    // `code`, since the classifier's early return would otherwise throw away
+    // this partial result.
+    if (isBatchFailure(error)) {
+      const described = request.describeError?.(error) ?? {
+        message: errorMessage,
+        code: "EXECUTION_ERROR",
+      };
+      errorMessage = described.tracked ?? errorMessage;
+      return createToolErrorResponse(
+        described.message,
+        described.code,
+        batchFailureDetails(error, effectiveSourceId)
+      );
     }
 
     // A connection/access failure is not a problem with the request itself —
