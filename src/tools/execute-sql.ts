@@ -6,11 +6,13 @@ import { policyFromReadonly, isReadOnlyPolicy, sqlVerdict } from "../utils/sql-a
 import { getToolRegistry } from "./registry.js";
 import { BUILTIN_TOOL_EXECUTE_SQL } from "./builtin-tools.js";
 import {
+  batchFailureDetails,
   getEffectiveSourceId,
   toStatementsPayload,
   trackToolRequest,
   tryClassifyConnectionError,
 } from "../utils/tool-handler-helpers.js";
+import { isBatchFailure } from "../connectors/batch-failure.js";
 
 // Schema for execute_sql tool. The raw shape stays exported for consumers
 // that iterate fields (zodToParameters); the wrapped object is built once at
@@ -79,6 +81,19 @@ export function createExecuteSqlToolHandler(sourceId?: string) {
     } catch (error) {
       success = false;
       errorMessage = (error as Error).message;
+      // Checked before connection-error classification. classifyConnectionError
+      // only matches on err.code/err.errno/the tunnel marker, and batchFailure()
+      // sets none of those, so this ordering doesn't shadow anything today - it's
+      // a preventive guard in case a batch failure ever does pick up a network
+      // `code`, since the classifier's early return would otherwise throw away
+      // this partial result.
+      if (isBatchFailure(error)) {
+        return createToolErrorResponse(
+          errorMessage,
+          "EXECUTION_ERROR",
+          batchFailureDetails(error, effectiveSourceId)
+        );
+      }
       const classified = tryClassifyConnectionError(error, sourceId, effectiveSourceId);
       if (classified) return classified;
       return createToolErrorResponse(errorMessage, "EXECUTION_ERROR");

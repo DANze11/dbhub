@@ -5,6 +5,7 @@
 
 import { ConnectorType, SQLResultSet } from "../connectors/interface.js";
 import { ConnectorManager } from "../connectors/manager.js";
+import type { BatchFailure } from "../connectors/batch-failure.js";
 import { allowedKeywords } from "./allowed-keywords.js";
 import { requestStore } from "../requests/index.js";
 import { getClientIdentifier } from "./client-identifier.js";
@@ -47,6 +48,29 @@ export function toStatementsPayload(
     // (and complete results don't pay the extra tokens).
     ...(set.truncated ? { truncated: true } : {}),
   }));
+}
+
+/**
+ * Shapes a `BatchFailure`'s partial output into the `details` object for a
+ * tool's error response. Shared by execute_sql and custom tools so a batch
+ * failure surfaces the same fields (partial statements/messages, which batch
+ * failed, `GO <n>` run info when present, and whether an open transaction was
+ * rolled back) regardless of entry point.
+ */
+export function batchFailureDetails(failure: BatchFailure, sourceId: string): Record<string, any> {
+  return {
+    statements: toStatementsPayload(failure.partialResult.resultSets),
+    ...(failure.partialResult.messages?.length ? { messages: failure.partialResult.messages } : {}),
+    failed_batch: failure.failedBatch,
+    total_batches: failure.totalBatches,
+    ...(failure.failedRun !== undefined
+      ? { failed_run: failure.failedRun, total_runs: failure.totalRuns }
+      : {}),
+    ...(failure.openTransactionRolledBack !== undefined
+      ? { open_transaction_rolled_back: failure.openTransactionRolledBack }
+      : {}),
+    source_id: sourceId,
+  };
 }
 
 /**

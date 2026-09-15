@@ -12,12 +12,14 @@ import {
 } from "../utils/response-formatter.js";
 import { mapArgumentsToArray } from "../utils/parameter-mapper.js";
 import {
+  batchFailureDetails,
   createReadonlyViolationMessage,
   toStatementsPayload,
   trackToolRequest,
   tryClassifyConnectionError,
 } from "../utils/tool-handler-helpers.js";
 import { policyFromReadonly, isReadOnlyPolicy, sqlVerdict } from "../utils/sql-access-policy.js";
+import { isBatchFailure } from "../connectors/batch-failure.js";
 
 /**
  * Build a Zod schema from parameter definitions
@@ -233,6 +235,23 @@ export function createCustomToolHandler(toolConfig: ToolConfig) {
     } catch (error) {
       success = false;
       errorMessage = (error as Error).message;
+      // Built once: the batch-failure path and the plain execution-error path
+      // below append the same context.
+      const sqlContext = `\n\nSQL: ${toolConfig.statement}\nParameters: ${JSON.stringify(paramValues)}`;
+
+      // Checked before connection-error classification, same as execute-sql.ts:
+      // today the classifier cannot match a batch failure (it looks at `code`,
+      // which a batch failure does not carry), but if one ever did, the
+      // classifier's early return would throw away the output of the batches
+      // that ran.
+      if (isBatchFailure(error)) {
+        errorMessage = `${errorMessage}${sqlContext}`;
+        return createToolErrorResponse(
+          errorMessage,
+          "EXECUTION_ERROR",
+          batchFailureDetails(error, toolConfig.source)
+        );
+      }
 
       // A connection/access failure is not a SQL problem — classify and return
       // it cleanly, ahead of the ZodError / SQL-context augmentation below.
@@ -245,7 +264,7 @@ export function createCustomToolHandler(toolConfig: ToolConfig) {
         errorMessage = `Parameter validation failed: ${issues}`;
       } else {
         // Add SQL context to execution errors for debugging
-        errorMessage = `${errorMessage}\n\nSQL: ${toolConfig.statement}\nParameters: ${JSON.stringify(paramValues)}`;
+        errorMessage = `${errorMessage}${sqlContext}`;
       }
 
       return createToolErrorResponse(errorMessage, "EXECUTION_ERROR");

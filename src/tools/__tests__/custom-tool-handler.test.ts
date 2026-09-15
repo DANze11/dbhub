@@ -6,7 +6,9 @@ import {
   createCustomToolHandler,
 } from "../custom-tool-handler.js";
 import { ConnectorManager } from "../../connectors/manager.js";
+import { batchFailure } from "../../connectors/batch-failure.js";
 import type { ToolConfig, ParameterConfig } from "../../types/config.js";
+import type { SQLResult } from "../../connectors/interface.js";
 
 // Auto-mock the connector manager so we control connection/execution behavior
 vi.mock("../../connectors/manager.js");
@@ -178,6 +180,70 @@ describe("Custom Tool Handler", () => {
       expect(payload.details.source_id).toBe(toolConfig.source);
       // Connection failures must NOT be augmented with SQL-context debugging info
       expect(payload.error).not.toContain("SQL:");
+    });
+  });
+
+  describe("createCustomToolHandler batch failure partial results", () => {
+    afterEach(() => {
+      vi.clearAllMocks();
+    });
+
+    it("surfaces partial output with SQL context when the connector rejects with a batch failure", async () => {
+      const partialResult: SQLResult = {
+        resultSets: [{ sql: "SELECT 1", rows: [{ id: 1 }], rowCount: 1 }],
+      };
+      vi.mocked(ConnectorManager.ensureConnected).mockResolvedValue(undefined as any);
+      vi.mocked(ConnectorManager.getCurrentConnector).mockReturnValue({
+        id: "sqlserver",
+        getId: () => "prod",
+        executeSQL: vi
+          .fn()
+          .mockRejectedValue(
+            batchFailure("Failed to execute query: batch 2 of 3: server error", partialResult, 2, 3)
+          ),
+      } as any);
+
+      const toolConfig: ToolConfig = {
+        name: "run_script",
+        source: "prod",
+        statement: "SELECT 1\nGO\nBAD\nGO\nSELECT 3",
+      } as any;
+
+      const handler = createCustomToolHandler(toolConfig);
+      const res: any = await handler({}, {});
+      const payload = JSON.parse(res.content[0].text);
+
+      expect(res.isError).toBe(true);
+      expect(payload.code).toBe("EXECUTION_ERROR");
+      expect(payload.error).toContain("SQL: SELECT 1\nGO\nBAD\nGO\nSELECT 3");
+      expect(payload.error).toContain("Parameters:");
+      expect(payload.details.statements).toEqual([{ sql: "SELECT 1", rows: [{ id: 1 }], count: 1 }]);
+      expect(payload.details.failed_batch).toBe(2);
+      expect(payload.details.total_batches).toBe(3);
+      expect(payload.details.source_id).toBe("prod");
+    });
+
+    it("does not attach batch-failure details for a plain execution error", async () => {
+      vi.mocked(ConnectorManager.ensureConnected).mockResolvedValue(undefined as any);
+      vi.mocked(ConnectorManager.getCurrentConnector).mockReturnValue({
+        id: "sqlserver",
+        getId: () => "prod",
+        executeSQL: vi.fn().mockRejectedValue(new Error("Database error")),
+      } as any);
+
+      const toolConfig: ToolConfig = {
+        name: "run_script",
+        source: "prod",
+        statement: "SELECT 1",
+      } as any;
+
+      const handler = createCustomToolHandler(toolConfig);
+      const res: any = await handler({}, {});
+      const payload = JSON.parse(res.content[0].text);
+
+      expect(res.isError).toBe(true);
+      expect(payload.code).toBe("EXECUTION_ERROR");
+      expect(payload.details?.statements).toBeUndefined();
     });
   });
 });
