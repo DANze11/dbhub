@@ -882,9 +882,10 @@ export class SQLServerConnector implements Connector {
    * must be capped exactly the way a plain batch is.
    *
    * A single statement is rewritten in place so its text (trailing semicolon,
-   * surrounding whitespace) reaches the server as written. The splitter drops
-   * the batch's final semicolon, which a trailing MERGE requires, so it is put
-   * back when the source had one.
+   * surrounding whitespace) reaches the server as written, and so is a batch
+   * none of whose statements needed a cap. The splitter drops the batch's final
+   * semicolon, which a trailing MERGE requires, so it is put back when the
+   * source had one.
    */
   private static applyMaxRowsToBatch(
     batchSQL: string,
@@ -911,15 +912,17 @@ export class SQLServerConnector implements Connector {
       SQLServerConnector.MODULE_DEFINITION.test(stripCommentsAndStrings(statement, "sqlserver"))
     );
     const rewritable = moduleStart === -1 ? statements.length : moduleStart;
-    return (
-      statements
-        .map((statement, i) =>
-          i < rewritable
-            ? SQLRowLimiter.applyMaxRowsForSQLServerWithTruncationProbe(statement, maxRows).sql
-            : statement
-        )
-        .join("\n;\n") + terminator
+    const capped = statements.map((statement, i) =>
+      i < rewritable
+        ? SQLRowLimiter.applyMaxRowsForSQLServerWithTruncationProbe(statement, maxRows).sql
+        : statement
     );
+    // Nothing was capped: send the batch as written. Reassembling it would
+    // reformat a module body on its way into sys.sql_modules.
+    if (capped.every((statement, i) => statement === statements[i])) {
+      return batchSQL;
+    }
+    return capped.join("\n;\n") + terminator;
   }
 
   /**

@@ -505,3 +505,75 @@ describe("SQL Server GO batches column handling", () => {
     expect(result.resultSets[0].rows).toEqual([Object.assign(Object.create(null), { n: 1, n_1: 2 })]);
   });
 });
+
+/**
+ * With `maxRows` set, a batch is rewritten statement by statement to cap what
+ * each SELECT returns. These tests pin what reaches the driver and what comes
+ * back, on the same mocked `mssql` as above.
+ */
+describe("SQL Server batches under maxRows", () => {
+  beforeEach(() => {
+    mssqlPoolCtor.mockReset();
+  });
+
+  // CRLF, indentation and a blank line on purpose: a reassembled batch loses them.
+  const PROCEDURE = [
+    "CREATE PROCEDURE dbo.p AS",
+    "BEGIN",
+    "    SET NOCOUNT ON;",
+    "",
+    "    SELECT * FROM dbo.t;",
+    "END",
+  ].join("\r\n");
+
+  // A module body lands in sys.sql_modules exactly as sent, so a batch with
+  // nothing to cap must not be reassembled on the way.
+  it("sends a GO batch with nothing to cap as written", async () => {
+    const connector = await connectedConnector();
+    const req1 = makeRequest({ recordsets: [], rowsAffected: [] });
+    const req2 = makeRequest({ recordsets: [[{ done: 1 }]], rowsAffected: [1] });
+    mssqlPoolCtor.mockReturnValueOnce(makeBatchPool([req1, req2]));
+
+    await connector.executeSQL(`${PROCEDURE}\r\nGO\r\nSELECT 1 AS done`, { maxRows: 1000 });
+
+    expect(req1.batch.mock.calls[0][0]).toContain(PROCEDURE);
+  });
+
+  // Same rule without a separator: the plain path shares the rewrite.
+  it("sends a plain batch with nothing to cap as written", async () => {
+    const query = vi.fn().mockResolvedValue({ recordsets: [], rowsAffected: [] });
+    mssqlPoolCtor.mockReturnValueOnce({
+      connect: vi.fn().mockResolvedValue(undefined),
+      request: () => ({ on: vi.fn(), query }),
+    });
+    const connector = new SQLServerConnector();
+    await connector.connect(DSN);
+
+    await connector.executeSQL(PROCEDURE, { maxRows: 1000 });
+
+    expect(query).toHaveBeenCalledWith(PROCEDURE);
+  });
+
+  // The GO path caps a batch the way the plain path does: every SELECT in it,
+  // not only the first, and each result set is trimmed and flagged on its own.
+  it("caps every SELECT of a GO batch and flags each result set separately", async () => {
+    const connector = await connectedConnector();
+    const three = (column: string) => [1, 2, 3].map((value) => ({ [column]: value }));
+    const req1 = makeRequest({ recordsets: [three("a"), three("b")], rowsAffected: [3, 3] });
+    const req2 = makeRequest({ recordsets: [[{ c: 1 }]], rowsAffected: [1] });
+    mssqlPoolCtor.mockReturnValueOnce(makeBatchPool([req1, req2]));
+
+    const result = await connector.executeSQL(
+      "SELECT a FROM t1; SELECT b FROM t2\nGO\nSELECT TOP 1 c FROM t3",
+      { maxRows: 2 }
+    );
+
+    // Both statements of batch 1 went out with the probe cap, maxRows + 1.
+    expect(req1.batch.mock.calls[0][0].match(/\bTOP\s+3\b/gi)).toHaveLength(2);
+    expect(result.resultSets.map((set) => [set.rowCount, set.truncated])).toEqual([
+      [2, true],
+      [2, true],
+      [1, undefined],
+    ]);
+  });
+});
